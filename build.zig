@@ -1,0 +1,712 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// Python configuration detected from the system
+const PythonConfig = struct {
+    version: []const u8,
+    version_major: u8,
+    version_minor: u8,
+    include_dir: []const u8,
+    /// Real pyconfig.h when it lives outside include_dir (Debian/Ubuntu multiarch)
+    config_h: ?[]const u8 = null,
+    lib_dir: ?[]const u8,
+    /// Secondary library directory (e.g. Debian/Ubuntu LIBPL where libpythonX.Y.so symlink lives)
+    libpl_dir: ?[]const u8 = null,
+    lib_name: []const u8,
+    /// Free-threaded (PEP 703) interpreter, e.g. python3.14t
+    gil_disabled: bool = false,
+};
+
+/// Get the Python executable name for the current platform
+fn getPythonCommand() []const u8 {
+    return if (builtin.os.tag == .windows) "python" else "python3";
+}
+
+/// Detect Python configuration using sysconfig (cross-platform)
+fn detectPython(b: *std.Build, python_cmd: []const u8) ?PythonConfig {
+    var out_code: u8 = 0;
+
+    // Try to get Python version
+    const version_result = b.runAllowFail(
+        &.{ python_cmd, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" },
+        &out_code,
+        .inherit,
+    ) catch return null;
+    if (out_code != 0) return null;
+    const version = std.mem.trim(u8, version_result, &std.ascii.whitespace);
+
+    // Parse version numbers
+    var version_major: u8 = 3;
+    var version_minor: u8 = 0;
+    if (std.mem.indexOf(u8, version, ".")) |dot| {
+        version_major = std.fmt.parseInt(u8, version[0..dot], 10) catch 3;
+        version_minor = std.fmt.parseInt(u8, version[dot + 1 ..], 10) catch 0;
+    }
+
+    // Get include directory using sysconfig (cross-platform)
+    const include_result = b.runAllowFail(
+        &.{ python_cmd, "-c", "import sysconfig; print(sysconfig.get_path('include'))" },
+        &out_code,
+        .inherit,
+    ) catch return null;
+    if (out_code != 0) return null;
+
+    const include_dir = std.mem.trim(u8, include_result, &std.ascii.whitespace);
+    if (include_dir.len == 0) return null;
+
+    // Debian/Ubuntu ship a dispatching include/pythonX.Y/pyconfig.h that pulls
+    // the real one from the multiarch directory via the system include path,
+    // which Zig only searches for native targets.
+    var config_h: ?[]const u8 = null;
+    if (b.runAllowFail(&.{
+        python_cmd,
+        "-c",
+        "import sysconfig as s,os;i=s.get_path('include');m=s.get_config_var('MULTIARCH') or '';" ++
+            "p=os.path.join(os.path.dirname(i),m,os.path.basename(i),'pyconfig.h');print(p if m and os.path.isfile(p) else '')",
+    }, &out_code, .inherit)) |r| {
+        const path = std.mem.trim(u8, r, &std.ascii.whitespace);
+        if (out_code == 0 and path.len > 0) config_h = path;
+    } else |_| {}
+
+    // Get library directory using sysconfig (cross-platform)
+    var lib_dir: ?[]const u8 = null;
+    if (b.runAllowFail(&.{
+        python_cmd,
+        "-c",
+        "import sysconfig,sys,os;d=sysconfig.get_config_var('LIBDIR');print(d if d else os.path.join(sys.prefix,'libs' if sys.platform=='win32' else 'lib'))",
+    }, &out_code, .inherit)) |libdir_result| {
+        if (out_code == 0) {
+            const libdir_trimmed = std.mem.trim(u8, libdir_result, &std.ascii.whitespace);
+            if (libdir_trimmed.len > 0) {
+                lib_dir = libdir_trimmed;
+            }
+        }
+    } else |_| {}
+
+    // Debian/Ubuntu place the unversioned libpythonX.Y.so symlink in LIBPL
+    // (e.g. /usr/lib/python3.14/config-3.14-x86_64-linux-gnu) while LIBDIR only
+    // holds libpythonX.Y.so.1.0.
+    var libpl_dir: ?[]const u8 = null;
+    if (b.runAllowFail(&.{
+        python_cmd,
+        "-c",
+        "import sysconfig; d=sysconfig.get_config_var('LIBPL'); print(d if d else '')",
+    }, &out_code, .inherit)) |libpl_result| {
+        if (out_code == 0) {
+            const libpl_trimmed = std.mem.trim(u8, libpl_result, &std.ascii.whitespace);
+            if (libpl_trimmed.len > 0) {
+                libpl_dir = libpl_trimmed;
+            }
+        }
+    } else |_| {}
+
+    // ABI flags: "t" for free-threaded builds (libpython3.14t / python314t.lib)
+    const abiflags: []const u8 = if (b.runAllowFail(&.{
+        python_cmd, "-c", "import sysconfig;print('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else '')",
+    }, &out_code, .inherit)) |r| std.mem.trim(u8, r, &std.ascii.whitespace) else |_| "";
+
+    // Construct library name based on platform
+    const lib_name = if (builtin.os.tag == .windows)
+        // Windows uses python<major><minor>[t] (no dot), e.g., python313, python314t
+        std.fmt.allocPrint(b.allocator, "python{d}{d}{s}", .{ version_major, version_minor, abiflags }) catch return null
+    else
+        // Unix uses python<major>.<minor>[t], e.g., python3.13, python3.14t
+        std.fmt.allocPrint(b.allocator, "python{s}{s}", .{ version, abiflags }) catch return null;
+
+    return PythonConfig{
+        .version = version,
+        .version_major = version_major,
+        .version_minor = version_minor,
+        .include_dir = include_dir,
+        .config_h = config_h,
+        .lib_dir = lib_dir,
+        .libpl_dir = libpl_dir,
+        .lib_name = lib_name,
+        .gil_disabled = abiflags.len > 0,
+    };
+}
+
+/// Create a translated C module for Python.h (replaces Zig 0.16's removed @cImport)
+fn createPythonCModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    abi3: bool,
+    python_include_dirs: ?[]const []const u8,
+    python_config: ?PythonConfig,
+) *std.Build.Module {
+    const c_wf = b.addWriteFiles();
+    const header_src = if (abi3)
+        \\#define PY_SSIZE_T_CLEAN 1
+        \\#ifdef _WIN32
+        \\#undef _FORTIFY_SOURCE
+        \\#endif
+        \\#define Py_LIMITED_API 0x030A0000
+        \\#include <Python.h>
+        \\
+    else
+        \\#define PY_SSIZE_T_CLEAN 1
+        \\#ifdef _WIN32
+        \\#undef _FORTIFY_SOURCE
+        \\#endif
+        \\#include <Python.h>
+        \\#include <datetime.h>
+        \\#include <structmember.h>
+        \\
+    ;
+    const header = c_wf.add(if (abi3) "python_c_abi3.h" else "python_c.h", header_src);
+    const tc = b.addTranslateC(.{
+        .root_source_file = header,
+        .target = target,
+        .optimize = optimize,
+    });
+    if (target.result.os.tag == .windows) {
+        tc.addCFlags(&.{"-U_FORTIFY_SOURCE"});
+    }
+    if (python_include_dirs) |dirs| {
+        for (dirs) |dir| {
+            tc.addIncludePath(b.graph.cwdRelativePath(dir));
+        }
+    } else if (python_config) |python| {
+        tc.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.config_h) |config_h| {
+            const base = std.fs.path.dirname(python.include_dir) orelse "";
+            if (std.mem.startsWith(u8, config_h, base) and config_h.len > base.len + 1) {
+                const cfg_wf = b.addWriteFiles();
+                _ = cfg_wf.addCopyFile(b.graph.cwdRelativePath(config_h), config_h[base.len + 1 ..]);
+                tc.addIncludePath(cfg_wf.getDirectory());
+            }
+        }
+    }
+    return tc.createModule();
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Sanitizer option
+    const sanitize = b.option(bool, "sanitize", "Enable address sanitizer") orelse false;
+
+    // ABI3 option - Python 3.10 minimum (see src/lib/python/types.zig)
+    // `zig4py build` sets ZIG4PY_ABI3 for projects with `abi3 = true`: a -D option
+    // would not reach this dependency from projects whose build.zig predates
+    // forwarding it (and would be rejected as unknown there). Either source
+    // enables abi3; newer templates forward their -Dabi3 (default false).
+    const abi3_env = if (b.graph.environ_map.get("ZIG4PY_ABI3")) |v| std.mem.eql(u8, v, "1") else false;
+    const abi3 = (b.option(bool, "abi3", "Enable Python Stable ABI (Limited API) mode") orelse false) or abi3_env;
+
+    // Optional: override Python include paths (used by pypi/build.zig for cross-compilation)
+    const python_include_dirs: ?[]const []const u8 = b.option([]const []const u8, "python-include-dirs", "Override Python include paths for cross-compilation") orelse
+        // `zig4py build` passes the headers for the wheel's target and Python
+        // version this way: -D options don't reach a dependency's build.zig.
+        if (b.graph.environ_map.get("ZIG4PY_PYTHON_INCLUDE")) |dir| b.allocator.dupe([]const u8, &.{dir}) catch @panic("OOM") else null;
+
+    // Optional: override Python executable (e.g. -Dpython=/path/to/python3 or ZIG4PY_PYTHON)
+    const python_cmd = b.option([]const u8, "python", "Path to Python executable") orelse
+        b.graph.environ_map.get("ZIG4PY_PYTHON") orelse
+        getPythonCommand();
+
+    // Detect Python on the system
+    const python_config = detectPython(b, python_cmd);
+
+    // CPython's headers reject the Limited API on free-threaded builds; fail
+    // with an actionable message instead of an opaque "C import failed".
+    if (abi3 and python_include_dirs == null) {
+        if (python_config) |pc| if (pc.gil_disabled) {
+            std.log.err("-Dabi3=true cannot target free-threaded Python {s}t: the Stable ABI does not " ++
+                "cover free-threaded builds. Use a regular interpreter for ABI3, or drop -Dabi3.", .{pc.version});
+            std.process.exit(1);
+        };
+    }
+
+    if (python_config == null and python_include_dirs == null) {
+        if (builtin.os.tag == .windows) {
+            std.log.warn("Python not detected! Make sure python is in PATH.", .{});
+        } else {
+            std.log.warn("Python not detected! Make sure python3 is in PATH.", .{});
+        }
+    }
+
+    // Create the version module - single source of truth for lib and CLI
+    const version_mod = b.addModule("version", .{
+        .root_source_file = b.path("src/version.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Create ABI3 options - passed to zig4py for compile-time ABI3 detection
+    const abi3_options = b.addOptions();
+    abi3_options.addOption(bool, "abi3", abi3);
+
+    // Create translated Python C API modules (replacing @cImport removed in Zig 0.17)
+    const python_c_mod = createPythonCModule(b, target, optimize, abi3, python_include_dirs, python_config);
+    const python_c_full_mod = if (abi3)
+        createPythonCModule(b, target, optimize, false, python_include_dirs, python_config)
+    else
+        python_c_mod;
+
+    // Create the zig4py module (library)
+    const zig4py_mod = b.addModule("zig4py", .{
+        .root_source_file = b.path("src/lib/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "version", .module = version_mod },
+            .{ .name = "python_c", .module = python_c_mod },
+        },
+    });
+
+    // Add build options to zig4py module (importable as "build_options")
+    zig4py_mod.addOptions("build_options", abi3_options);
+
+    // Add Python include path to the module
+    if (python_include_dirs) |dirs| {
+        // Cross-compilation: use explicitly provided include paths
+        for (dirs) |dir| {
+            zig4py_mod.addIncludePath(b.graph.cwdRelativePath(dir));
+        }
+    } else if (python_config) |python| {
+        zig4py_mod.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.config_h) |config_h| {
+            // Serve the dispatcher's `#include <multiarch/pythonX.Y/pyconfig.h>`
+            // from a generated directory holding just that one file.
+            const base = std.fs.path.dirname(python.include_dir) orelse "";
+            if (std.mem.startsWith(u8, config_h, base) and config_h.len > base.len + 1) {
+                const wf = b.addWriteFiles();
+                _ = wf.addCopyFile(b.graph.cwdRelativePath(config_h), config_h[base.len + 1 ..]);
+                zig4py_mod.addIncludePath(wf.getDirectory());
+            }
+        }
+    }
+
+    // ========================================================================
+    // Example Python Extension Module
+    // ========================================================================
+
+    const example_user_mod = b.createModule(.{
+        .root_source_file = b.path("examples/example_module.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zig4py", .module = zig4py_mod },
+        },
+    });
+    const example_lib = b.addLibrary(.{
+        .name = "example",
+        .linkage = .dynamic,
+        .root_module = example_user_mod,
+    });
+
+    // Enable sanitizers if requested
+    if (sanitize) {
+        example_lib.root_module.sanitize_c = .full;
+    }
+
+    // Link against Python
+    if (python_config) |python| {
+        example_user_mod.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.lib_dir) |lib_dir| {
+            example_lib.root_module.addLibraryPath(b.graph.cwdRelativePath(lib_dir));
+        }
+        if (python.libpl_dir) |libpl_dir| {
+            example_lib.root_module.addLibraryPath(b.graph.cwdRelativePath(libpl_dir));
+        }
+        example_lib.root_module.linkSystemLibrary(python.lib_name, .{});
+    }
+    example_lib.root_module.link_libc = true;
+
+    // Install as .so file (Unix) or .pyd file (Windows)
+    const ext = if (builtin.os.tag == .windows) ".pyd" else ".so";
+    const install_example = b.addInstallArtifact(example_lib, .{
+        .dest_sub_path = "example" ++ ext,
+    });
+
+    const example_step = b.step("example", "Build the example Python module");
+    example_step.dependOn(&install_example.step);
+
+    // ========================================================================
+    // ABI3 Example Python Extension Module
+    // ========================================================================
+
+    const example_abi3_user_mod = b.createModule(.{
+        .root_source_file = b.path("examples/example_abi3.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zig4py", .module = zig4py_mod },
+        },
+    });
+    const example_abi3_lib = b.addLibrary(.{
+        .name = "example_abi3",
+        .linkage = .dynamic,
+        .root_module = example_abi3_user_mod,
+    });
+
+    // Enable sanitizers if requested
+    if (sanitize) {
+        example_abi3_lib.root_module.sanitize_c = .full;
+    }
+
+    // Link against Python
+    if (python_config) |python| {
+        example_abi3_user_mod.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.lib_dir) |lib_dir| {
+            example_abi3_lib.root_module.addLibraryPath(b.graph.cwdRelativePath(lib_dir));
+        }
+        if (python.libpl_dir) |libpl_dir| {
+            example_abi3_lib.root_module.addLibraryPath(b.graph.cwdRelativePath(libpl_dir));
+        }
+        example_abi3_lib.root_module.linkSystemLibrary(python.lib_name, .{});
+    }
+    example_abi3_lib.root_module.link_libc = true;
+
+    // Install as .so file (Unix) or .pyd file (Windows)
+    const install_example_abi3 = b.addInstallArtifact(example_abi3_lib, .{
+        .dest_sub_path = "example_abi3" ++ ext,
+    });
+
+    const example_abi3_step = b.step("example_abi3", "Build the ABI3-compatible example Python module");
+    example_abi3_step.dependOn(&install_example_abi3.step);
+
+    // ========================================================================
+    // Test Suite
+    // ========================================================================
+
+    // Generate test stub library source code for symreader tests
+    // Includes both symbol-based and section-based stub embedding
+    const test_stub_source =
+        \\//! Test stub library for symreader tests
+        \\const test_stubs_content = "# Test stub content\ndef hello(): ...\n";
+        \\
+        \\// Symbol-based exports (for non-stripped binaries)
+        \\pub const __zig4py_stubs_ptr__: [*]const u8 = test_stubs_content.ptr;
+        \\pub const __zig4py_stubs_len__: usize = test_stubs_content.len;
+        \\comptime {
+        \\    @export(&__zig4py_stubs_ptr__, .{ .name = "__zig4py_stubs_data__" });
+        \\    @export(&__zig4py_stubs_len__, .{ .name = "__zig4py_stubs_len__" });
+        \\}
+        \\
+        \\// Section-based embedding (survives stripping)
+        \\// Format: "ZIG4PYST" magic (8 bytes) + length (8 bytes LE) + content
+        \\const builtin = @import("builtin");
+        \\const section_name = if (builtin.os.tag == .macos) "__DATA,__z4pstub" else ".z4pstub";
+        \\pub const __zig4py_stubs_section__: [16 + test_stubs_content.len]u8 linksection(section_name) = blk: {
+        \\    var data: [16 + test_stubs_content.len]u8 = undefined;
+        \\    // 8-byte magic header
+        \\    @memcpy(data[0..8], "ZIG4PYST");
+        \\    // 8-byte little-endian length
+        \\    const len = test_stubs_content.len;
+        \\    data[8] = @truncate(len);
+        \\    data[9] = @truncate(len >> 8);
+        \\    data[10] = @truncate(len >> 16);
+        \\    data[11] = @truncate(len >> 24);
+        \\    data[12] = @truncate(len >> 32);
+        \\    data[13] = @truncate(len >> 40);
+        \\    data[14] = @truncate(len >> 48);
+        \\    data[15] = @truncate(len >> 56);
+        \\    // Copy stub content
+        \\    @memcpy(data[16..], test_stubs_content);
+        \\    break :blk data;
+        \\};
+        \\
+        \\// Force the section data to be retained by exporting it
+        \\comptime {
+        \\    @export(&__zig4py_stubs_section__, .{ .name = "__zig4py_stubs_section__" });
+        \\}
+        \\
+        \\pub export fn PyInit_test_stub() ?*anyopaque { return null; }
+    ;
+
+    const wf = b.addWriteFiles();
+    const test_stub_file = wf.add("test_stub_lib.zig", test_stub_source);
+
+    // Build test stub libraries for each target format (ELF, PE, Mach-O)
+    const symreader_test_targets = [_]struct {
+        query: std.Target.Query,
+        name: []const u8,
+        ext: []const u8,
+    }{
+        .{ .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }, .name = "test_stub_elf", .ext = ".so" },
+        .{ .query = .{ .cpu_arch = .x86_64, .os_tag = .windows }, .name = "test_stub_pe", .ext = ".dll" },
+        .{ .query = .{ .cpu_arch = .x86_64, .os_tag = .macos }, .name = "test_stub_macho", .ext = ".dylib" },
+    };
+
+    var test_stub_installs: [3]*std.Build.Step = undefined;
+
+    for (symreader_test_targets, 0..) |t, i| {
+        const stub_target = b.resolveTargetQuery(t.query);
+        const stub_lib = b.addLibrary(.{
+            .name = t.name,
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = test_stub_file,
+                .target = stub_target,
+                .optimize = .Debug,
+            }),
+        });
+
+        const install_stub = b.addInstallArtifact(stub_lib, .{
+            .dest_dir = .{ .override = .{ .custom = "test_bins" } },
+            .dest_sub_path = b.fmt("{s}{s}", .{ t.name, t.ext }),
+        });
+
+        test_stub_installs[i] = &install_stub.step;
+    }
+
+    // Create symreader module for tests
+    const symreader_mod = b.addModule("symreader", .{
+        .root_source_file = b.path("src/cli/symreader.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "symreader", .module = symreader_mod },
+                .{ .name = "version", .module = version_mod },
+                .{ .name = "python_c", .module = python_c_full_mod },
+            },
+        }),
+    });
+
+    // Pass test binary paths to tests via build options
+    const test_options = b.addOptions();
+    test_options.addOption([]const u8, "elf_test_lib", "zig-out/test_bins/test_stub_elf.so");
+    test_options.addOption([]const u8, "pe_test_lib", "zig-out/test_bins/test_stub_pe.dll");
+    test_options.addOption([]const u8, "macho_test_lib", "zig-out/test_bins/test_stub_macho.dylib");
+    tests.root_module.addOptions("test_config", test_options);
+
+    // Add build_options for ABI3 (always false for tests)
+    const test_abi3_options = b.addOptions();
+    test_abi3_options.addOption(bool, "abi3", false);
+    tests.root_module.addOptions("build_options", test_abi3_options);
+
+    // Enable sanitizers if requested
+    if (sanitize) {
+        tests.root_module.sanitize_c = .full;
+    }
+
+    // Link against Python for embedding
+    if (python_config) |python| {
+        tests.root_module.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.lib_dir) |lib_dir| {
+            tests.root_module.addLibraryPath(b.graph.cwdRelativePath(lib_dir));
+            if (target.result.os.tag != .windows) {
+                tests.root_module.addRPath(b.graph.cwdRelativePath(lib_dir));
+            }
+        }
+        if (python.libpl_dir) |libpl_dir| {
+            tests.root_module.addLibraryPath(b.graph.cwdRelativePath(libpl_dir));
+        }
+        tests.root_module.linkSystemLibrary(python.lib_name, .{});
+    }
+    tests.root_module.link_libc = true;
+
+    const run_tests = b.addRunArtifact(tests);
+    run_tests.setCwd(b.path("."));
+    // Tests depend on the example module and test stub libs being built first
+    run_tests.step.dependOn(&install_example.step);
+    for (test_stub_installs) |install_step| {
+        run_tests.step.dependOn(install_step);
+    }
+
+    const test_step = b.step("test", "Run the zig4py test suite");
+    test_step.dependOn(&run_tests.step);
+
+    // ========================================================================
+    // ABI3 Test Suite
+    // ========================================================================
+
+    const tests_abi3 = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests_abi3.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "version", .module = version_mod },
+                .{ .name = "python_c", .module = python_c_full_mod },
+            },
+        }),
+    });
+
+    // Add build_options for ABI3 (always false for tests - we use embedding)
+    const test_abi3_options_for_abi3_tests = b.addOptions();
+    test_abi3_options_for_abi3_tests.addOption(bool, "abi3", false);
+    tests_abi3.root_module.addOptions("build_options", test_abi3_options_for_abi3_tests);
+
+    // Enable sanitizers if requested
+    if (sanitize) {
+        tests_abi3.root_module.sanitize_c = .full;
+    }
+
+    // Link against Python for embedding
+    if (python_config) |python| {
+        tests_abi3.root_module.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (python.lib_dir) |lib_dir| {
+            tests_abi3.root_module.addLibraryPath(b.graph.cwdRelativePath(lib_dir));
+            if (target.result.os.tag != .windows) {
+                tests_abi3.root_module.addRPath(b.graph.cwdRelativePath(lib_dir));
+            }
+        }
+        if (python.libpl_dir) |libpl_dir| {
+            tests_abi3.root_module.addLibraryPath(b.graph.cwdRelativePath(libpl_dir));
+        }
+        tests_abi3.root_module.linkSystemLibrary(python.lib_name, .{});
+    }
+    tests_abi3.root_module.link_libc = true;
+
+    const run_tests_abi3 = b.addRunArtifact(tests_abi3);
+    run_tests_abi3.setCwd(b.path("."));
+    // ABI3 tests depend on the ABI3 example module being built first
+    run_tests_abi3.step.dependOn(&install_example_abi3.step);
+
+    const test_abi3_step = b.step("test_abi3", "Run the zig4py ABI3 test suite");
+    test_abi3_step.dependOn(&run_tests_abi3.step);
+
+    // ========================================================================
+    // CLI Executable (zig4py command)
+    // ========================================================================
+
+    // Use musl on Linux to avoid dependency on system glibc toolchain.
+    // Recent GCC versions (15+) emit .sframe sections with R_X86_64_PC64
+    // relocations that Zig's linker cannot handle.
+    const cli_target = if (builtin.os.tag == .linux)
+        b.resolveTargetQuery(.{
+            .cpu_arch = builtin.cpu.arch,
+            .os_tag = .linux,
+            .abi = .musl,
+        })
+    else
+        target;
+
+    const cli_version_mod = b.addModule("version-cli", .{
+        .root_source_file = b.path("src/version.zig"),
+        .target = cli_target,
+        .optimize = optimize,
+    });
+
+    const cli_exe = b.addExecutable(.{
+        .name = "zig4py",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/main.zig"),
+            .target = cli_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "version", .module = cli_version_mod },
+            },
+        }),
+    });
+
+    const install_cli = b.addInstallArtifact(cli_exe, .{});
+
+    const cli_step = b.step("cli", "Build the zig4py CLI tool");
+    cli_step.dependOn(&install_cli.step);
+
+    // CLI unit tests (zip/deflate, wheel naming, project scaffolding)
+    const cli_tests = b.addTest(.{ .root_module = cli_exe.root_module });
+    const test_cli_step = b.step("test_cli", "Run the zig4py CLI unit tests");
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+    // The Zig version pin test reads repository files by relative path
+    run_cli_tests.setCwd(b.path("."));
+    test_cli_step.dependOn(&run_cli_tests.step);
+
+    // Run CLI step for quick testing
+    const run_cli = b.addRunArtifact(cli_exe);
+    run_cli.step.dependOn(&install_cli.step);
+    run_cli.addPassthruArgs();
+
+    const run_cli_step = b.step("run", "Run the zig4py CLI tool");
+    run_cli_step.dependOn(&run_cli.step);
+
+    // ========================================================================
+    // Cross-compile CLI for all major OS/arch pairs
+    // ========================================================================
+
+    const release_targets = [_]std.Target.Query{
+        .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows },
+        .{ .cpu_arch = .aarch64, .os_tag = .windows },
+    };
+
+    const release_step = b.step("release", "Build CLI for all platforms (x86_64/aarch64 for Linux/macOS/Windows)");
+
+    for (release_targets) |t| {
+        const release_target = b.resolveTargetQuery(t);
+
+        const release_version_mod = b.addModule(b.fmt("version-{s}-{s}", .{
+            @tagName(t.cpu_arch.?),
+            @tagName(t.os_tag.?),
+        }), .{
+            .root_source_file = b.path("src/version.zig"),
+            .target = release_target,
+            .optimize = .ReleaseSmall,
+        });
+
+        const release_exe = b.addExecutable(.{
+            .name = "zig4py",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cli/main.zig"),
+                .target = release_target,
+                .optimize = .ReleaseSmall,
+                .strip = true,
+                .imports = &.{
+                    .{ .name = "version", .module = release_version_mod },
+                },
+            }),
+        });
+
+        // Statically link libc for fully static binaries
+
+        const target_name = b.fmt("zig4py-{s}-{s}{s}", .{
+            @tagName(t.cpu_arch.?),
+            @tagName(t.os_tag.?),
+            if (t.os_tag.? == .windows) ".exe" else "",
+        });
+
+        const install_release = b.addInstallArtifact(release_exe, .{
+            .dest_dir = .{ .override = .{ .custom = "release" } },
+            .dest_sub_path = target_name,
+        });
+
+        release_step.dependOn(&install_release.step);
+    }
+
+    // ========================================================================
+    // Default step just shows info
+    // ========================================================================
+
+    const default_step = b.step("info", "Show build information");
+    if (python_config) |python| {
+        const info_cmd = b.addSystemCommand(&.{
+            "echo",
+            std.fmt.allocPrint(b.allocator,
+                \\
+                \\zig4py - Python bindings for Zig
+                \\==============================
+                \\Python version: {s}
+                \\Include dir:   {s}
+                \\Library:       {s}
+                \\
+                \\To build the example module:
+                \\  zig build example
+                \\
+                \\To build the CLI tool:
+                \\  zig build cli
+                \\
+                \\Then test the example:
+                \\  cd zig-out/lib
+                \\  python3 -c "import example; print(example.add(2, 3))"
+                \\
+            , .{ python.version, python.include_dir, python.lib_name }) catch "Error",
+        });
+        default_step.dependOn(&info_cmd.step);
+    }
+}

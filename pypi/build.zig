@@ -1,0 +1,210 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// Python configuration detected from the system
+const PythonConfig = struct {
+    version: []const u8,
+    version_major: u8,
+    version_minor: u8,
+    include_dir: []const u8,
+    lib_dir: ?[]const u8,
+    lib_name: []const u8,
+};
+
+fn getPythonCommand() []const u8 {
+    return if (builtin.os.tag == .windows) "python" else "python3";
+}
+
+fn detectPython(b: *std.Build, python_cmd: []const u8) ?PythonConfig {
+    var out_code: u8 = 0;
+
+    const version_result = b.runAllowFail(
+        &.{ python_cmd, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" },
+        &out_code,
+        .inherit,
+    ) catch return null;
+    if (out_code != 0) return null;
+    const version = std.mem.trim(u8, version_result, &std.ascii.whitespace);
+
+    var version_major: u8 = 3;
+    var version_minor: u8 = 0;
+    if (std.mem.indexOf(u8, version, ".")) |dot| {
+        version_major = std.fmt.parseInt(u8, version[0..dot], 10) catch 3;
+        version_minor = std.fmt.parseInt(u8, version[dot + 1 ..], 10) catch 0;
+    }
+
+    const include_result = b.runAllowFail(
+        &.{ python_cmd, "-c", "import sysconfig; print(sysconfig.get_path('include'))" },
+        &out_code,
+        .inherit,
+    ) catch return null;
+    if (out_code != 0) return null;
+    const include_dir = std.mem.trim(u8, include_result, &std.ascii.whitespace);
+    if (include_dir.len == 0) return null;
+
+    var lib_dir: ?[]const u8 = null;
+    if (b.runAllowFail(&.{
+        python_cmd,
+        "-c",
+        "import sysconfig,sys,os;d=sysconfig.get_config_var('LIBDIR');print(d if d else os.path.join(sys.prefix,'libs' if sys.platform=='win32' else 'lib'))",
+    }, &out_code, .inherit)) |libdir_result| {
+        if (out_code == 0) {
+            const libdir_trimmed = std.mem.trim(u8, libdir_result, &std.ascii.whitespace);
+            if (libdir_trimmed.len > 0) {
+                lib_dir = libdir_trimmed;
+            }
+        }
+    } else |_| {}
+
+    const lib_name = if (builtin.os.tag == .windows)
+        std.fmt.allocPrint(b.allocator, "python{d}{d}", .{ version_major, version_minor }) catch return null
+    else
+        std.fmt.allocPrint(b.allocator, "python{s}", .{version}) catch return null;
+
+    return PythonConfig{
+        .version = version,
+        .version_major = version_major,
+        .version_minor = version_minor,
+        .include_dir = include_dir,
+        .lib_dir = lib_dir,
+        .lib_name = lib_name,
+    };
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Optional: path to downloaded CPython headers for cross-compilation.
+    // When set, these headers are used instead of the host Python's headers.
+    // Expected layout:
+    //   <dir>/*.h, <dir>/cpython/*.h  — platform-independent CPython headers
+    //   <dir>/unix/pyconfig.h         — pyconfig.h for Linux/macOS targets
+    //   <dir>/windows/pyconfig.h      — pyconfig.h for Windows targets (from PC/pyconfig.h)
+    const python_headers_dir = b.option([]const u8, "python-headers-dir", "Path to downloaded CPython headers for cross-compilation");
+    const python_cmd = b.option([]const u8, "python", "Path to Python executable") orelse
+        b.graph.environ_map.get("ZIG4PY_PYTHON") orelse
+        getPythonCommand();
+
+    const python_config = detectPython(b, python_cmd);
+
+    if (python_config == null and python_headers_dir == null) {
+        std.log.warn("Python not detected! Make sure python3 is in PATH or pass -Dpython-headers-dir.", .{});
+    }
+
+    // Build the list of Python include dirs for cross-compilation.
+    // These are passed to the zig4py dependency so its Python.h translation finds
+    // the correct headers instead of the host Python's.
+    // Note: build_wheels.py stages the correct pyconfig.h (unix or windows)
+    // directly into the headers directory before each build.
+    const target_os = target.result.os.tag;
+    const cross_include_dirs: ?[]const []const u8 = if (python_headers_dir) |headers_dir|
+        b.allocator.dupe([]const u8, &.{headers_dir}) catch @panic("OOM")
+    else
+        null;
+
+    // Get the zig4py dependency (points to ../)
+    // Enable abi3 (Python Stable ABI) so the extension is compatible with Python 3.10+
+    // and can be cross-compiled without target-specific Python libraries.
+    const zig4py_dep = b.dependency("zig4py", .{
+        .target = target,
+        .optimize = optimize,
+        .abi3 = true,
+        .python = python_cmd,
+        .@"python-include-dirs" = cross_include_dirs,
+    });
+
+    const zig4py_mod = zig4py_dep.module("zig4py");
+
+    // Reuse the version module exposed by the zig4py dependency
+    const version_mod = zig4py_dep.module("version");
+
+    // Create a virtual source directory containing lib.zig alongside all CLI files.
+    // This lets lib.zig do @import("project.zig") etc., and CLI files can cross-import
+    // each other since they're all in the same module tree.
+    const cli_path: std.Build.LazyPath = b.path("../src/cli");
+    const wf = b.addWriteFiles();
+    _ = wf.addCopyFile(b.path("src/lib.zig"), "lib.zig");
+    // Copy every CLI source file (a hard-coded list silently broke when files were added)
+    _ = wf.addCopyDirectory(cli_path, "", .{ .include_extensions = &.{".zig"} });
+
+    // Create the user lib module (lib.zig + CLI files)
+    const user_lib_mod = b.createModule(.{
+        .root_source_file = wf.getDirectory().path(b, "lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zig4py", .module = zig4py_mod },
+            .{ .name = "version", .module = version_mod },
+        },
+    });
+
+    // Build the shared library
+    const lib = b.addLibrary(.{
+        .name = "_zig4py",
+        .linkage = .dynamic,
+        .root_module = user_lib_mod,
+    });
+
+    // Link Python headers (needed for compilation).
+    // On Linux/macOS, do NOT link against libpython — the symbols are provided
+    // by the Python interpreter at runtime. Linking against a specific version
+    // would hardcode it into the .so, breaking abi3 cross-version compatibility.
+    // On Windows, link against python3.dll (the version-agnostic stable ABI DLL)
+    // instead of python3XX.dll, so the extension works across all Python 3.x.
+    if (python_headers_dir) |headers_dir| {
+        // Cross-compilation: use downloaded CPython headers.
+        // build_wheels.py stages the correct pyconfig.h into this directory.
+        lib.root_module.addIncludePath(b.graph.cwdRelativePath(headers_dir));
+        user_lib_mod.addIncludePath(b.graph.cwdRelativePath(headers_dir));
+
+        if (target_os == .windows) {
+            // Generate python3.lib import library from python3.def using zig dlltool.
+            // The .def file is generated by build_wheels.py from CPython's stable_abi.toml.
+            const def_path = std.fmt.allocPrint(b.allocator, "{s}/windows/python3.def", .{headers_dir}) catch @panic("OOM");
+            const dlltool = b.addSystemCommand(&.{ "zig", "dlltool" });
+            dlltool.addArgs(&.{ "-d", def_path });
+            dlltool.addArgs(&.{"-l"});
+            const python3_lib = dlltool.addOutputFileArg("python3.lib");
+            dlltool.addArgs(&.{
+                "-m",
+                switch (target.result.cpu.arch) {
+                    .x86 => "i386",
+                    .x86_64 => "i386:x86-64",
+                    .aarch64 => "arm64",
+                    .arm => "arm",
+                    else => "i386:x86-64",
+                },
+            });
+            lib.root_module.addObjectFile(python3_lib);
+        }
+    } else if (python_config) |python| {
+        // Native build: use host Python's headers
+        lib.root_module.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        user_lib_mod.addIncludePath(b.graph.cwdRelativePath(python.include_dir));
+        if (target_os == .windows) {
+            if (python.lib_dir) |lib_dir| {
+                lib.root_module.addLibraryPath(b.graph.cwdRelativePath(lib_dir));
+            }
+            // Link against python3.dll (stable ABI), not python3XX.dll
+            lib.root_module.linkSystemLibrary("python3", .{});
+        }
+    }
+
+    // On macOS, allow undefined symbols so Python C API symbols are resolved
+    // at load time by the interpreter (same behavior as Linux). Without this,
+    // the macOS linker errors out on unresolved _Py* symbols during cross-compilation.
+    if (target_os == .macos) {
+        lib.linker_allow_shlib_undefined = true;
+    }
+
+    lib.root_module.link_libc = true;
+
+    // Install as .so (Unix) or .pyd (Windows)
+    const dest_name = if (target_os == .windows) "_zig4py.pyd" else "_zig4py.so";
+    const install = b.addInstallArtifact(lib, .{
+        .dest_sub_path = dest_name,
+    });
+
+    b.getInstallStep().dependOn(&install.step);
+}

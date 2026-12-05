@@ -1,0 +1,16 @@
+.{
+    .name = .zig4py_pypi,
+    .version = "0.13.10",
+    .fingerprint = 0x3235a2ba0282fd1f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zig4py = .{
+            .path = "..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

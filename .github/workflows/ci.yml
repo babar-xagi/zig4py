@@ -1,0 +1,559 @@
+name: CI
+
+on:
+    pull_request:
+        branches: [main]
+        paths:
+            - "src/lib/**"
+            - "src/cli/**"
+            - "src/tests.zig"
+            - "src/tests_abi3.zig"
+            - "examples/**"
+            - "build.zig"
+            - "build.zig.zon"
+            - ".github/workflows/ci.yml"
+
+jobs:
+    format:
+        name: Check Formatting
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Check format
+              run: zig fmt --check src/ build.zig examples/
+
+    test:
+        name: Test (Python ${{ matrix.python-version }})
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                # 3.14t: free-threaded build (PEP 703); the example module
+                # declares .gil_used = false, so the suite runs without the GIL
+                python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Setup Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: ${{ matrix.python-version }}
+
+            - name: Install numpy
+              run: pip install numpy
+
+            - name: Cache Zig
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cache/zig
+                      zig-cache
+                  key: zig-cache-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+                  restore-keys: |
+                      zig-cache-${{ runner.os }}-py${{ matrix.python-version }}-
+
+            - name: Run tests
+              run: zig build test
+
+            # Optimized builds expose undefined behavior that happens to work in
+            # Debug (e.g. returning slices of dead stack frames). On 3.14t this
+            # also runs the free-threading stress tests with optimizations.
+            - name: Run tests (ReleaseSafe)
+              run: zig build test -Doptimize=ReleaseSafe
+
+    test-abi3:
+        name: Test ABI3 (Python ${{ matrix.python-version }})
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Setup Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: ${{ matrix.python-version }}
+
+            - name: Install numpy
+              run: pip install numpy
+
+            - name: Cache Zig
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cache/zig
+                      zig-cache
+                  key: zig-cache-${{ runner.os }}-abi3-py${{ matrix.python-version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+                  restore-keys: |
+                      zig-cache-${{ runner.os }}-abi3-py${{ matrix.python-version }}-
+
+            - name: Run ABI3 tests
+              run: zig build test_abi3
+
+            # The default run compiles without Py_LIMITED_API; this one builds
+            # the example against the real Stable ABI headers.
+            - name: Run ABI3 tests (Limited API)
+              run: zig build test_abi3 -Dabi3=true
+
+            - name: Run ABI3 tests (Limited API, ReleaseSafe)
+              run: zig build test_abi3 -Dabi3=true -Doptimize=ReleaseSafe
+
+    build:
+        name: Build Library & CLI
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Setup Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+
+            - name: Cache Zig
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cache/zig
+                      zig-cache
+                  key: zig-cache-${{ runner.os }}-build-${{ hashFiles('build.zig', 'build.zig.zon') }}
+                  restore-keys: |
+                      zig-cache-${{ runner.os }}-build-
+
+            - name: Build library
+              run: zig build
+
+            - name: Build CLI
+              run: zig build cli
+
+            - name: Run CLI unit tests
+              run: zig build test_cli
+
+            - name: Cross-compile CLI for all platforms
+              run: zig build release
+
+            # The pip-installable backend builds zig4py in ABI3 mode and embeds
+            # the CLI, so it catches regressions neither suite above sees.
+            - name: Build pypi backend
+              working-directory: pypi
+              run: zig build
+
+            # End-to-end packaging: the zig4py wheel as a PEP 517/660 build
+            # backend for a freshly generated project (regular + editable).
+            - name: pip install . and pip install -e . via zig4py.backend
+              run: |
+                  zig build cli
+                  (cd pypi && python build_wheels.py --current-only)
+                  python -m venv /tmp/venv
+                  /tmp/venv/bin/pip install pypi/dist/*.whl
+                  mkdir -p /tmp/proj && cd /tmp/proj
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" init --local "$GITHUB_WORKSPACE" demo
+                  cp -r demo demo_editable
+                  (cd demo && /tmp/venv/bin/pip install --no-build-isolation .)
+                  (cd / && /tmp/venv/bin/python -c "import demo; assert demo.add(2, 3) == 5")
+                  /tmp/venv/bin/pip uninstall -y demo
+                  (cd demo_editable && /tmp/venv/bin/pip install --no-build-isolation -e .)
+                  (cd / && /tmp/venv/bin/python -c "import demo; assert demo.add(2, 3) == 5")
+                  /tmp/venv/bin/pip show demo | grep "Editable project location"
+
+            # Issue #60: a source install in pip's isolated build environment
+            # with no Zig on PATH gets the compiler from the `ziglang` package.
+            - name: pip install . with build isolation and no system Zig
+              run: |
+                  /tmp/venv/bin/pip uninstall -y demo
+                  cd /tmp/proj
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" init --local "$GITHUB_WORKSPACE" isolated
+                  NOZIG_PATH=$(echo "$PATH" | tr ':' '\n' | grep -vi zig | paste -sd: -)
+                  if PATH="$NOZIG_PATH" command -v zig; then echo "zig still on PATH"; exit 1; fi
+                  (cd isolated && PATH="$NOZIG_PATH" PIP_FIND_LINKS="$GITHUB_WORKSPACE/pypi/dist" /tmp/venv/bin/pip install .)
+                  (cd / && /tmp/venv/bin/python -c "import isolated; assert isolated.add(2, 3) == 5")
+
+    # `zig4py build` on each OS: a generated project builds a portable wheel whose
+    # platform tag is read from the binary, and the wheel installs and imports.
+    # Linux also cross-builds every target from one machine.
+    wheels:
+        name: Wheels (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest, macos-latest]
+        defaults:
+            run:
+                shell: bash
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Setup Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: "3.12"
+
+            - name: Build CLI
+              run: zig build cli
+
+            - name: zig4py build --release, install, import
+              run: |
+                  ZIG4PY="$PWD/zig-out/bin/zig4py"
+                  mkdir -p ../wheel-proj && cd ../wheel-proj
+                  "$ZIG4PY" init --local "$GITHUB_WORKSPACE" demo
+                  cd demo
+                  "$ZIG4PY" build --release
+                  ls dist
+                  # manylinux_* is portable; a bare linux_* tag is not
+                  case "$(ls dist)" in
+                      *-linux_*) echo "Linux wheel is not portable"; exit 1 ;;
+                  esac
+                  python -m pip install dist/*.whl
+                  (cd / && python -c "import demo; assert demo.add(2, 3) == 5; print('ok')")
+
+            # `abi3 = true` must produce a Stable ABI module (PyType_FromSpec),
+            # not a version-specific one (PyType_Ready) with an abi3 tag.
+            - name: abi3 = true builds a real Stable ABI module
+              if: runner.os == 'Linux'
+              run: |
+                  cd ../wheel-proj
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" init --local "$GITHUB_WORKSPACE" abiproj
+                  cd abiproj
+                  sed -i 's/^\[tool.zig4py\]/[tool.zig4py]\nabi3 = true/' pyproject.toml
+                  python - <<'PY'
+                  p = "src/lib.zig"
+                  s = open(p).read()
+                  s = s.replace("pub const Module = zig4py.module(.{",
+                      "const Box = struct {\n    v: i64,\n};\n\npub const Module = zig4py.module(.{", 1)
+                  s = s.replace(".classes = &.{},", '.classes = &.{zig4py.class("Box", Box)},', 1)
+                  open(p, "w").write(s)
+                  PY
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" build --release
+                  ls dist/*-cp310-abi3-*.whl
+                  nm -D --undefined-only zig-out/lib/abiproj.so | grep -q " PyType_FromSpec"
+                  if nm -D --undefined-only zig-out/lib/abiproj.so | grep -q " PyType_Ready$"; then
+                      echo "abi3 build uses PyType_Ready: not a Stable ABI build"; exit 1
+                  fi
+
+            - name: Cross-build every target
+              if: runner.os == 'Linux'
+              run: |
+                  cd ../wheel-proj/demo && rm -rf dist
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" build --release --target all --python 3.13
+                  ls dist
+                  for tag in manylinux_2_17_x86_64 manylinux_2_17_aarch64 macosx_13_0_x86_64 macosx_13_0_arm64 win_amd64 win_arm64; do
+                      ls dist/*-cp313-cp313-$tag.whl
+                  done
+
+            # `zig4py build` refuses a Windows module with constants holding an
+            # import slot's address instead of Python's data. The example module
+            # (exception tables, singletons, types) is the one that exercises it.
+            - name: Windows modules read Python data through the import table
+              if: runner.os == 'Linux'
+              run: |
+                  cd ../wheel-proj
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" init --local "$GITHUB_WORKSPACE" example
+                  cd example
+                  cp "$GITHUB_WORKSPACE"/examples/example_module.zig src/lib.zig
+                  cp "$GITHUB_WORKSPACE"/examples/wide_class.zig "$GITHUB_WORKSPACE"/examples/from_extras.zig src/
+                  "$GITHUB_WORKSPACE/zig-out/bin/zig4py" build --release --target x86_64-windows,aarch64-windows --python 3.13
+                  ls dist/*-win_amd64.whl dist/*-win_arm64.whl
+
+    example-module:
+        name: Example Module (${{ matrix.os }}, Python ${{ matrix.python-version }})
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest, macos-latest]
+                python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Zig
+              uses: goto-bus-stop/setup-zig@v2
+              with:
+                  version: 0.17.1
+
+            - name: Setup Python
+              uses: actions/setup-python@v5
+              with:
+                  python-version: ${{ matrix.python-version }}
+
+            - name: Install numpy
+              run: pip install numpy
+
+            - name: Cache Zig
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cache/zig
+                      zig-cache
+                  key: zig-cache-${{ runner.os }}-example-py${{ matrix.python-version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+                  restore-keys: |
+                      zig-cache-${{ runner.os }}-example-py${{ matrix.python-version }}-
+
+            - name: Build example module
+              run: zig build example
+
+            - name: Test example module (Unix)
+              if: runner.os != 'Windows'
+              run: |
+                  python -c "
+                  import sys
+                  sys.path.insert(0, 'zig-out/lib')
+                  import example
+
+                  # Basic functions
+                  assert example.add(2, 3) == 5, 'add failed'
+                  assert example.multiply(4, 5) == 20.0, 'multiply failed'
+                  assert example.is_even(4) == True, 'is_even failed'
+                  assert example.greet('World') == 'Hello from Zig!', 'greet failed'
+                  assert example.answer() == 42, 'answer failed'
+
+                  # Point class
+                  p1 = example.Point(3.0, 4.0)
+                  assert p1.x == 3.0 and p1.y == 4.0, 'Point init failed'
+                  assert p1.magnitude() == 5.0, 'magnitude failed'
+                  p2 = example.Point(1.0, 2.0)
+                  p3 = p1 + p2
+                  assert p3.x == 4.0 and p3.y == 6.0, 'Point add failed'
+                  assert (p1 == example.Point(3.0, 4.0)), 'Point eq failed'
+
+                  # FrozenPoint (immutable)
+                  fp = example.FrozenPoint(1.0, 2.0)
+                  try:
+                      fp.x = 5.0
+                      assert False, 'FrozenPoint should be immutable'
+                  except AttributeError:
+                      pass
+
+                  # Stack (__base__ inheritance from list)
+                  s = example.Stack()
+                  s.push(1)
+                  s.push(2)
+                  s.append(3)  # inherited from list
+                  assert len(s) == 3, 'Stack len failed'
+                  assert list(s) == [1, 2, 3], 'Stack content failed'
+
+                  # DefaultDict (__base__ inheritance from dict)
+                  dd = example.DefaultDict()
+                  dd['key'] = 100
+                  assert dd['key'] == 100, 'DefaultDict get failed'
+                  assert dd['missing'] == 'missing', 'DefaultDict __missing__ failed'
+
+                  # Circle class attributes
+                  assert example.Circle.PI > 3.14, 'Circle.PI failed'
+                  c = example.Circle(5.0)
+                  assert c.area() > 78, 'Circle.area failed'
+
+                  # Iterator views
+                  assert example.iter_sum([1, 2, 3, 4, 5]) == 15, 'iter_sum failed'
+                  assert example.iter_sum(x for x in range(1, 6)) == 15, 'iter_sum generator failed'
+                  assert example.iter_max([3, 1, 4, 1, 5, 9]) == 9, 'iter_max failed'
+
+                  # Dict/Set views
+                  assert example.dict_len({'a': 1, 'b': 2}) == 2, 'dict_len failed'
+                  assert example.sum_dict_values({'a': 1, 'b': 2, 'c': 3}) == 6, 'sum_dict_values failed'
+                  assert example.set_len({1, 2, 3}) == 3, 'set_len failed'
+                  assert example.sum_set({1, 2, 3, 4, 5}) == 15, 'sum_set failed'
+
+                  # DateTime types (make_date returns hardcoded 2024-07-04)
+                  d = example.make_date()
+                  assert d.year == 2024 and d.month == 7 and d.day == 4, 'make_date failed'
+
+                  # Error handling
+                  try:
+                      example.divide(1.0, 0.0)
+                      assert False, 'divide by zero should raise'
+                  except RuntimeError:
+                      pass
+
+                  # Custom exception
+                  try:
+                      example.validate_positive(-5)
+                      assert False, 'validate_positive should raise'
+                  except example.ValidationError:
+                      pass
+
+                  # NumPy (if available)
+                  import numpy as np
+                  arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+                  assert example.numpy_sum(arr) == 15.0, 'numpy_sum failed'
+                  assert example.numpy_mean(arr) == 3.0, 'numpy_mean failed'
+                  arr2 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+                  example.numpy_scale(arr2, 2.0)
+                  assert list(arr2) == [2.0, 4.0, 6.0], 'numpy_scale failed'
+
+                  # Submodule
+                  assert example.math.factorial(5) == 120, 'math.factorial failed'
+                  assert example.math.gcd(12, 8) == 4, 'math.gcd failed'
+                  assert example.math.is_prime(17) == True, 'math.is_prime failed'
+
+                  print('All tests passed!')
+                  "
+
+            - name: Test example module (Windows)
+              if: runner.os == 'Windows'
+              run: |
+                  python -c "import sys; sys.path.insert(0, 'zig-out/bin'); import example; assert example.add(2, 3) == 5; print('Basic import works')"
+                  python -c @"
+                  import sys
+                  sys.path.insert(0, 'zig-out/bin')
+                  import example
+
+                  # Basic functions
+                  assert example.add(2, 3) == 5, 'add failed'
+                  assert example.multiply(4, 5) == 20.0, 'multiply failed'
+                  assert example.is_even(4) == True, 'is_even failed'
+                  assert example.greet('World') == 'Hello from Zig!', 'greet failed'
+                  assert example.answer() == 42, 'answer failed'
+
+                  # Point class
+                  p1 = example.Point(3.0, 4.0)
+                  assert p1.x == 3.0 and p1.y == 4.0, 'Point init failed'
+                  assert p1.magnitude() == 5.0, 'magnitude failed'
+                  p2 = example.Point(1.0, 2.0)
+                  p3 = p1 + p2
+                  assert p3.x == 4.0 and p3.y == 6.0, 'Point add failed'
+                  assert (p1 == example.Point(3.0, 4.0)), 'Point eq failed'
+
+                  # FrozenPoint (immutable)
+                  fp = example.FrozenPoint(1.0, 2.0)
+                  try:
+                      fp.x = 5.0
+                      assert False, 'FrozenPoint should be immutable'
+                  except AttributeError:
+                      pass
+
+                  # Stack (__base__ inheritance from list)
+                  s = example.Stack()
+                  s.push(1)
+                  s.push(2)
+                  s.append(3)
+                  assert len(s) == 3, 'Stack len failed'
+                  assert list(s) == [1, 2, 3], 'Stack content failed'
+
+                  # DefaultDict (__base__ inheritance from dict)
+                  dd = example.DefaultDict()
+                  dd['key'] = 100
+                  assert dd['key'] == 100, 'DefaultDict get failed'
+                  assert dd['missing'] == 'missing', 'DefaultDict __missing__ failed'
+
+                  # Circle class attributes
+                  assert example.Circle.PI > 3.14, 'Circle.PI failed'
+                  c = example.Circle(5.0)
+                  assert c.area() > 78, 'Circle.area failed'
+
+                  # Iterator views
+                  assert example.iter_sum([1, 2, 3, 4, 5]) == 15, 'iter_sum failed'
+                  assert example.iter_sum(x for x in range(1, 6)) == 15, 'iter_sum generator failed'
+                  assert example.iter_max([3, 1, 4, 1, 5, 9]) == 9, 'iter_max failed'
+
+                  # Dict/Set views
+                  assert example.dict_len({'a': 1, 'b': 2}) == 2, 'dict_len failed'
+                  assert example.sum_dict_values({'a': 1, 'b': 2, 'c': 3}) == 6, 'sum_dict_values failed'
+                  assert example.set_len({1, 2, 3}) == 3, 'set_len failed'
+                  assert example.sum_set({1, 2, 3, 4, 5}) == 15, 'sum_set failed'
+
+                  # DateTime types (make_date returns hardcoded 2024-07-04)
+                  d = example.make_date()
+                  assert d.year == 2024 and d.month == 7 and d.day == 4, 'make_date failed'
+
+                  # Error handling
+                  try:
+                      example.divide(1.0, 0.0)
+                      assert False, 'divide by zero should raise'
+                  except RuntimeError:
+                      pass
+
+                  # Custom exception
+                  try:
+                      example.validate_positive(-5)
+                      assert False, 'validate_positive should raise'
+                  except example.ValidationError:
+                      pass
+
+                  # NumPy (if available)
+                  import numpy as np
+                  arr = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+                  assert example.numpy_sum(arr) == 15.0, 'numpy_sum failed'
+                  assert example.numpy_mean(arr) == 3.0, 'numpy_mean failed'
+                  arr2 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+                  example.numpy_scale(arr2, 2.0)
+                  assert list(arr2) == [2.0, 4.0, 6.0], 'numpy_scale failed'
+
+                  # Submodule
+                  assert example.math.factorial(5) == 120, 'math.factorial failed'
+                  assert example.math.gcd(12, 8) == 4, 'math.gcd failed'
+                  assert example.math.is_prime(17) == True, 'math.is_prime failed'
+
+                  print('All tests passed!')
+                  "@
+
+            # Optimized builds can put the address of Python's data (None, the
+            # PyExc_* objects, types) in constants; on Windows those must be
+            # read through the import table at run time, or the module hands
+            # out the import slot as the object and crashes.
+            - name: Test example module, optimized (Windows)
+              if: runner.os == 'Windows'
+              shell: bash
+              run: |
+                  zig build example -Doptimize=ReleaseFast
+                  python - <<'PY'
+                  import sys
+                  sys.path.insert(0, 'zig-out/bin')
+                  import example
+                  # Exceptions from error mappings and well-known error names
+                  for call, exc, msg in (
+                      (lambda: example.divide(1.0, 0.0), RuntimeError, 'DivisionByZero'),
+                      (lambda: example.checked_named(n=5000), ValueError, 'Value exceeds maximum of 1000'),
+                      (lambda: example.test_raise_discard(-1), ValueError, 'value must be non-negative'),
+                      (lambda: example.clamp_to(), TypeError, 'WrongArgumentCount'),
+                  ):
+                      try:
+                          call()
+                          raise AssertionError('no exception')
+                      except exc as e:
+                          assert str(e) == msg, (exc, str(e))
+                  # Singletons and type objects
+                  assert example.clamp_to(500) == 100
+                  assert example.is_even(4) is True and example.is_even(3) is False
+                  assert example.WideClass(2).read_39('x', 1) == 42
+                  print('Optimized build OK')
+                  PY
