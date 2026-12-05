@@ -182,6 +182,11 @@ fn createPythonCModule(
 }
 
 pub fn build(b: *std.Build) void {
+    // This build script reads ZIG4PY_* environment variables and queries Python
+    // sysconfig at configure time; mark the configure cache as uncacheable so
+    // Zig 0.17+ does not reuse stale include paths or ABI3 settings across runs.
+    b.graph.poisonCache();
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 

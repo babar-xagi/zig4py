@@ -72,6 +72,9 @@ fn detectPython(b: *std.Build, python_cmd: []const u8) ?PythonConfig {
 }
 
 pub fn build(b: *std.Build) void {
+    // Queries Python sysconfig / ZIG4PY_PYTHON at configure time.
+    b.graph.poisonCache();
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
