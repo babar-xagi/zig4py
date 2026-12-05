@@ -5,7 +5,7 @@ All notable changes to **zig4py** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 🚀 [Unreleased] — Zig 0.17.1 Port
+## [0.13.10] - 2026-12-05
 
 ### ✨ Changed
 - ⚡ **Ported the entire codebase to Zig 0.17.1** across the runtime library, CLI, examples, and `pypi/` backend.
@@ -18,11 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 🔧 Replaced `std.meta.Tuple(...)` with the `@Tuple(...)` builtin.
 - 🔧 Replaced removed `std.fmt.bufPrintZ(...)` with `std.mem.printSentinel(..., 0)`.
 - 🔧 Replaced `std.ascii.indexOfIgnoreCase` with `std.ascii.findIgnoreCase`.
-- 🐍 Added Debian/Ubuntu `LIBPL` detection, `addRPath` for embedded test binaries, and `-Dpython` / `ZIG4PY_PYTHON` interpreter override support in `build.zig` and `pypi/build.zig`.
-- 🧪 Fixed `symreader` stub extraction test binary resolution when invoking `zig build test` from outside the repository root.
-- 🏷️ Fixed template version placeholder length handling in `zig4py init` (`{[zig4py_version]s}`).
+- 🐍 Added Debian/Ubuntu `LIBPL` detection, `addRPath` for embedded test binaries, `-Dpython` / `ZIG4PY_PYTHON` override support, and automatic `python-build-standalone` header download when host `Python.h` is missing.
+- 🔄 Added `b.graph.poisonCache()` in `build.zig` and `pypi/build.zig` so Zig 0.17+ does not reuse stale configure caches when `ZIG4PY_PYTHON_INCLUDE` or `ZIG4PY_ABI3` changes.
+- 🧪 Fixed `symreader` stub extraction test binary resolution and CLI template version placeholder handling.
 
-## [0.13.10] - 2026-10-07
+## [0.13.10-upstream] - 2026-10-07
 
 ### Fixed
 - **Optimized Windows builds could hand out an import slot as a Python object.** PyOZ took the address of Python's data (`&c._Py_NoneStruct`, the `PyExc_*` variables, type objects) as if it were known at link time. On Windows that data lives in the Python DLL and its address is only known at run time, from the import table; the optimizer placed such addresses in constant tables (the 61-entry exception table behind error mappings), and the linker filled them with the import slots' addresses. Raising a mapped exception from a release build could then crash. Every access now goes through `pyoz.py.types.pyData`, an `@extern` with `is_dll_import` on Windows, so the address is always loaded from the import slot, as `__declspec(dllimport)` does in C. This covers `Py_None`/`Py_True`/`Py_False`/`Py_NotImplemented`, all `PyExc_*` accessors and the type objects.
