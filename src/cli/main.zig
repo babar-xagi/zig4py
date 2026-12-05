@@ -27,23 +27,45 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Dispatch to command handlers
-    if (std.mem.eql(u8, command, "init")) {
-        try commands.init(ctx, args[2..]);
-    } else if (std.mem.eql(u8, command, "build")) {
-        try commands.build(ctx, args[2..]);
-    } else if (std.mem.eql(u8, command, "develop")) {
-        try commands.develop(ctx, args[2..]);
-    } else if (std.mem.eql(u8, command, "publish")) {
-        try commands.publish(ctx, args[2..]);
-    } else if (std.mem.eql(u8, command, "test")) {
-        try commands.runTests(ctx, args[2..]);
-    } else if (std.mem.eql(u8, command, "bench")) {
-        try commands.runBench(ctx, args[2..]);
-    } else {
+    const result = if (std.mem.eql(u8, command, "init"))
+        commands.init(ctx, args[2..])
+    else if (std.mem.eql(u8, command, "build"))
+        commands.build(ctx, args[2..])
+    else if (std.mem.eql(u8, command, "develop"))
+        commands.develop(ctx, args[2..])
+    else if (std.mem.eql(u8, command, "publish"))
+        commands.publish(ctx, args[2..])
+    else if (std.mem.eql(u8, command, "test"))
+        commands.runTests(ctx, args[2..])
+    else if (std.mem.eql(u8, command, "bench"))
+        commands.runBench(ctx, args[2..])
+    else {
         std.debug.print("Unknown command: {s}\n\n", .{command});
         printUsage();
         std.process.exit(1);
-    }
+    };
+    result catch |err| {
+        switch (err) {
+            error.BuildFailed,
+            error.PyProjectNotFound,
+            error.NoBuildZig,
+            error.PythonNotFound,
+            error.ZigNotFound,
+            error.PipInstallFailed,
+            error.DownloadFailed,
+            error.ChecksumMissing,
+            error.ChecksumMismatch,
+            error.UnsupportedPython,
+            error.HeadersNotFound,
+            error.MissingProjectName,
+            error.InvalidModuleName,
+            error.DirectoryExists,
+            error.UnknownOption,
+            => {},
+            else => std.debug.print("Error: {s}\n", .{@errorName(err)}),
+        }
+        std.process.exit(1);
+    };
 }
 
 fn printVersion() void {

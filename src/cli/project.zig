@@ -348,7 +348,13 @@ fn fetchDependencyHash(allocator: std.mem.Allocator, io: Io, dir: Io.Dir) bool {
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (!sys.exitedOk(result.term)) {
-        std.debug.print("  Note: 'zig fetch' failed; once online, remove the zig4py entry from build.zig.zon, then run:\n    zig fetch --save=zig4py {s}\n", .{url});
+        const err_msg = std.mem.trim(u8, result.stderr, &std.ascii.whitespace);
+        if (err_msg.len > 0) {
+            std.debug.print("  Note: 'zig fetch' failed ({s})\n", .{err_msg});
+        } else {
+            std.debug.print("  Note: 'zig fetch' failed.\n", .{});
+        }
+        std.debug.print("  Once online, remove the zig4py entry from build.zig.zon, then run:\n    zig fetch --save=zig4py {s}\n", .{url});
         return false;
     }
     return true;

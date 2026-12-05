@@ -186,8 +186,13 @@ pub fn buildModule(ctx: Ctx, opts: BuildOptions) !BuildResult {
     std.debug.print("  Python {s}\n", .{py.name(&py_buf)});
     std.debug.print("  Module: {s}\n", .{config.getModulePath()});
 
-    // Headers: the host's if they match, otherwise python-build-standalone's
-    const use_host_headers = target.isHost() and host_spec != null and host_spec.?.eql(py);
+    // Headers: the host's if they exist and match, otherwise python-build-standalone's
+    const host_has_headers = if (host_python) |p| blk: {
+        const py_h = std.fs.path.join(allocator, &.{ p.include_dir, "Python.h" }) catch break :blk false;
+        defer allocator.free(py_h);
+        break :blk sys.exists(io, py_h);
+    } else false;
+    const use_host_headers = target.isHost() and host_has_headers and host_spec != null and host_spec.?.eql(py);
     var downloaded: ?pyheaders.Headers = null;
     defer if (downloaded) |*h| h.deinit(allocator);
     if (!use_host_headers) downloaded = try pyheaders.get(ctx, target, py);
